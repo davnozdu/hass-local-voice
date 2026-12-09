@@ -1,0 +1,9 @@
+native/.tinyasr/
+native/host/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.pt
+models/
+.DS_Store

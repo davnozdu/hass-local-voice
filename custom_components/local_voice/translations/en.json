@@ -1,0 +1,76 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Local Voice",
+        "description": "Speech recognition and synthesis on this server, without the cloud. About 57 MB of models are downloaded on first start.",
+        "data": {
+          "asr_language": "Recognition language",
+          "asr_mode": "Recognition mode",
+          "voice": "Voice",
+          "speed": "Speech speed",
+          "threads": "CPU threads"
+        },
+        "data_description": {
+          "asr_language": "The language you speak. Automatic picks among Russian, English and Ukrainian but makes more mistakes.",
+          "asr_mode": "Accurate weighs 4 hypotheses and is about a quarter slower. Fast keeps one.",
+          "voice": "Voice for answers (Russian only).",
+          "speed": "1 is normal speed.",
+          "threads": "CPU cores used for recognition and speech."
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Local Voice settings",
+        "data": {
+          "asr_language": "Recognition language",
+          "asr_mode": "Recognition mode",
+          "voice": "Voice",
+          "speed": "Speech speed",
+          "threads": "CPU threads"
+        },
+        "data_description": {
+          "asr_language": "The language you speak. Automatic picks among Russian, English and Ukrainian but makes more mistakes.",
+          "asr_mode": "Accurate weighs 4 hypotheses and is about a quarter slower. Fast keeps one.",
+          "voice": "Voice for answers (Russian only).",
+          "speed": "1 is normal speed.",
+          "threads": "CPU cores used for recognition and speech."
+        }
+      }
+    }
+  },
+  "selector": {
+    "asr_language": {
+      "options": {
+        "ru": "Russian",
+        "en": "English",
+        "uk": "Ukrainian",
+        "auto": "Automatic (ru/en/uk)"
+      }
+    },
+    "asr_mode": {
+      "options": {
+        "accurate": "Accurate",
+        "fast": "Fast"
+      }
+    }
+  },
+  "entity": {
+    "stt": {
+      "stt": {
+        "name": "Speech recognition"
+      }
+    },
+    "tts": {
+      "tts": {
+        "name": "Speech"
+      }
+    }
+  }
+}
