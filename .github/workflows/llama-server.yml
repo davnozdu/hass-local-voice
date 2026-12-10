@@ -1,0 +1,70 @@
+name: llama-server
+
+# Собираем статический llama-server под Alpine (musl) для встроенного режима интеграции:
+# Home Assistant Core живёт на musl, glibc-бинарь там не запустится.
+on:
+  workflow_dispatch:
+    inputs:
+      llama_ref:
+        description: "Тег или ветка llama.cpp"
+        default: "master"
+  push:
+    tags: ["bin-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: alpine:3.20
+    steps:
+      - name: Зависимости
+        run: |
+          apk add --no-cache build-base cmake git linux-headers
+
+      - name: Исходники llama.cpp
+        run: |
+          git clone --depth 1 --branch "${{ github.event.inputs.llama_ref || 'master' }}" \
+            https://github.com/ggml-org/llama.cpp src
+
+      - name: Сборка
+        working-directory: src
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_BACKEND_DL=OFF \
+            -DLLAMA_CURL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build --target llama-server -j"$(nproc)"
+
+      - name: Проверка, что библиотек не требует
+        working-directory: src
+        run: |
+          cp build/bin/llama-server /tmp/llama-server
+          ldd /tmp/llama-server || true
+          /tmp/llama-server --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-server-${{ matrix.arch }}
+          path: src/build/bin/llama-server
+          if-no-files-found: error
+
+      - name: Приложить к релизу
+        if: startsWith(github.ref, 'refs/tags/bin-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: src/build/bin/llama-server
+          asset-name: llama-server-${{ matrix.arch }}

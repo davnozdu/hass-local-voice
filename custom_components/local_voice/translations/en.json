@@ -9,14 +9,24 @@
           "asr_mode": "Recognition mode",
           "voice": "Voice",
           "speed": "Speech speed",
-          "threads": "CPU threads"
+          "threads": "CPU threads",
+          "intent_enabled": "Intent model",
+          "intent_url": "Model address (when not embedded)",
+          "intent_model": "Model name",
+          "intent_timeout": "Answer timeout, s",
+          "intent_embedded": "Model inside Home Assistant"
         },
         "data_description": {
           "asr_language": "The language you speak. Automatic picks among Russian, English and Ukrainian but makes more mistakes.",
           "asr_mode": "Accurate weighs 4 hypotheses and is about a quarter slower. Fast keeps one.",
           "voice": "Voice for answers (Russian only).",
           "speed": "1 is normal speed.",
-          "threads": "CPU cores used for recognition and speech."
+          "threads": "CPU cores used for recognition and speech.",
+          "intent_enabled": "Route commands to the local FunctionGemma add-on.",
+          "intent_url": "Only a local address is allowed: the model never leaves this server.",
+          "intent_model": "Name reported to the add-on.",
+          "intent_timeout": "How long to wait for one command.",
+          "intent_embedded": "Start llama-server from the integration: no add-on, no network."
         }
       }
     },
@@ -33,14 +43,24 @@
           "asr_mode": "Recognition mode",
           "voice": "Voice",
           "speed": "Speech speed",
-          "threads": "CPU threads"
+          "threads": "CPU threads",
+          "intent_enabled": "Intent model",
+          "intent_url": "Model address (when not embedded)",
+          "intent_model": "Model name",
+          "intent_timeout": "Answer timeout, s",
+          "intent_embedded": "Model inside Home Assistant"
         },
         "data_description": {
           "asr_language": "The language you speak. Automatic picks among Russian, English and Ukrainian but makes more mistakes.",
           "asr_mode": "Accurate weighs 4 hypotheses and is about a quarter slower. Fast keeps one.",
           "voice": "Voice for answers (Russian only).",
           "speed": "1 is normal speed.",
-          "threads": "CPU cores used for recognition and speech."
+          "threads": "CPU cores used for recognition and speech.",
+          "intent_enabled": "Route commands to the local FunctionGemma add-on.",
+          "intent_url": "Only a local address is allowed: the model never leaves this server.",
+          "intent_model": "Name reported to the add-on.",
+          "intent_timeout": "How long to wait for one command.",
+          "intent_embedded": "Start llama-server from the integration: no add-on, no network."
         }
       }
     }
@@ -70,6 +90,11 @@
     "tts": {
       "tts": {
         "name": "Speech"
+      }
+    },
+    "conversation": {
+      "conversation": {
+        "name": "Intent model"
       }
     }
   }

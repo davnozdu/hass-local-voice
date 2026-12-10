@@ -32,17 +32,19 @@ def _sha256(path: Path) -> str:
 def model_ready(directory: Path, model: ModelFile) -> bool:
     """True if the unpacked model is present and intact (blocking)."""
     path = directory / model.name
-    return path.is_file() and _sha256(path) == model.sha256
+    if not path.is_file():
+        return False
+    return not model.sha256 or _sha256(path) == model.sha256
 
 
 def _unpack(gz_path: Path, model: ModelFile, target: Path) -> None:
     """Verify the download, unpack it next to the target, verify, then move into place."""
-    if _sha256(gz_path) != model.gz_sha256:
+    if model.gz_sha256 and _sha256(gz_path) != model.gz_sha256:
         raise ModelError(f"{model.name}: checksum of the download does not match")
     tmp = target.with_name(target.name + ".part")
     with gzip.open(gz_path, "rb") as src, tmp.open("wb") as dst:
         shutil.copyfileobj(src, dst, CHUNK)
-    if _sha256(tmp) != model.sha256:
+    if model.sha256 and _sha256(tmp) != model.sha256:
         tmp.unlink(missing_ok=True)
         raise ModelError(f"{model.name}: checksum of the unpacked model does not match")
     os.replace(tmp, target)

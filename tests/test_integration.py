@@ -8,6 +8,7 @@ import pytest
 from homeassistant.components import stt, tts
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.setup import async_setup_component
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -17,7 +18,9 @@ from .conftest import to_pcm16k
 
 
 @pytest.fixture(autouse=True)
-def _enable(enable_custom_integrations):
+async def _enable(enable_custom_integrations, hass: HomeAssistant):
+    """The conversation platform needs the assistant's exposed-entity registry."""
+    await async_setup_component(hass, "homeassistant", {})
     yield
 
 
@@ -56,7 +59,7 @@ async def test_config_flow_defaults(hass: HomeAssistant):
 
 
 async def test_stt_and_tts_in_home_assistant(hass: HomeAssistant, installed):
-    entry = MockConfigEntry(domain=DOMAIN, options=dict(DEFAULTS))
+    entry = MockConfigEntry(domain=DOMAIN, options={**DEFAULTS, "intent_enabled": False})
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -99,7 +102,8 @@ async def test_stt_and_tts_in_home_assistant(hass: HomeAssistant, installed):
     # Settings change reloads the entry with the new values.
     flow = await hass.config_entries.options.async_init(entry.entry_id)
     await hass.config_entries.options.async_configure(
-        flow["flow_id"], {**DEFAULTS, "asr_mode": "fast", "voice": "baya", "speed": 1.3, "threads": 2}
+        flow["flow_id"], {**DEFAULTS, "asr_mode": "fast", "voice": "baya", "speed": 1.3, "threads": 2,
+                          "intent_enabled": False}
     )
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED

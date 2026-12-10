@@ -1,0 +1,28 @@
+name: Local LLM (FunctionGemma)
+version: "0.1.0"
+slug: local_llm
+description: FunctionGemma 270M распознаёт русские команды для умного дома. Работает только внутри Home Assistant, наружу ничего не отдаёт.
+url: https://github.com/davnozdu/hass-local-voice
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+panel_icon: mdi:home-assistant
+options:
+  model_url: https://github.com/davnozdu/hass-local-voice/releases/download/model-fn-ru/functiongemma-ha-ru-q8_0.gguf
+  model_sha256: ""
+  threads: 4
+  context: 2048
+  parallel: 1
+schema:
+  model_url: url
+  model_sha256: str?
+  threads: int(1, 8)
+  context: int(512, 8192)
+  parallel: int(1, 4)
+ports:
+  8080/tcp: null
+ports_description:
+  8080/tcp: Внутренний порт (публиковать не нужно)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,11 +15,28 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 
-from .const import DEFAULTS, CONF_THREADS, DOMAIN, MODEL_ASR, MODEL_TTS, MODEL_VAD, MODELS, MODELS_DIR
+from .const import (
+    CONF_INTENT_EMBEDDED,
+    CONF_INTENT_ENABLED,
+    CONF_INTENT_URL,
+    CONF_THREADS,
+    DEFAULTS,
+    DOMAIN,
+    INTENT_DEFAULT_URL,
+    MODEL_ASR,
+    MODEL_INTENT,
+    MODEL_TTS,
+    MODEL_VAD,
+    MODELS,
+    MODELS_DIR,
+)
 from .engine import AsrServer, EngineError, binary_path
+from .llama import LlamaError, LlamaServer
 from .models import ModelError, ensure_models
 
-PLATFORMS = [Platform.STT, Platform.TTS]
+PLATFORMS = [Platform.STT, Platform.TTS, Platform.CONVERSATION]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -28,6 +47,7 @@ class LocalVoiceData:
     asr: AsrServer
     tts_binary: Path
     tts_model: Path
+    llama: LlamaServer | None = None
 
 
 type LocalVoiceConfigEntry = ConfigEntry[LocalVoiceData]
@@ -68,7 +88,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: LocalVoiceConfigEntry) -
     except (EngineError, OSError) as err:
         raise ConfigEntryNotReady(f"Speech recognition did not start: {err}") from err
 
-    entry.runtime_data = LocalVoiceData(settings, asr, tts_bin, directory / MODEL_TTS.name)
+    llama: LlamaServer | None = None
+    if settings.get(CONF_INTENT_ENABLED) and settings.get(CONF_INTENT_URL) == INTENT_DEFAULT_URL:
+        try:
+            await ensure_models(hass, async_get_clientsession(hass), directory, (MODEL_INTENT,))
+            llama_bin = await hass.async_add_executor_job(binary_path, "llama-server")
+        except (ModelError, EngineError) as err:
+            _LOGGER.error("Intent model is not available: %s", err)
+        else:
+            llama = LlamaServer(
+                llama_bin,
+                directory / MODEL_INTENT.name,
+                int(settings[CONF_THREADS]),
+            )
+            try:
+                await llama.start()
+            except Exception as err:  # noqa: BLE001 — speech must work even if the model does not
+                _LOGGER.error("Intent model did not start: %s", err)
+                llama = None
+
+    entry.runtime_data = LocalVoiceData(settings, asr, tts_bin, directory / MODEL_TTS.name, llama)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
@@ -79,6 +118,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: LocalVoiceConfigEntry) 
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
         await entry.runtime_data.asr.stop()
+        if entry.runtime_data.llama is not None:
+            await entry.runtime_data.llama.stop()
     return unloaded
 
 

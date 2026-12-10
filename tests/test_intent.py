@@ -1,0 +1,361 @@
+"""Tests for the intent agent: parsing, prompt building and service calls.
+
+The model itself is not needed: every test feeds the answer the local llama-server
+would return and checks what Home Assistant gets.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from custom_components.local_voice import commands as intent
+from custom_components.local_voice.conversation import IntentSettings, LocalVoiceIntentAgent
+
+KITCHEN = intent.Entity("light.kitchen", "свет на кухне", "кухня", "light")
+LIVING = intent.Entity("light.living_room", "свет в гостиной", "гостиная", "light")
+BEDROOM = intent.Entity("light.bedroom", "свет в спальне", "спальня", "light")
+BATH = intent.Entity("light.bathroom", "свет в ванной", "ванная", "light")
+HALL = intent.Entity("light.hallway", "свет в коридоре", "коридор", "light")
+SHELVES = intent.Entity("light.shelves", "подсветка полок", "гостиная", "light")
+KETTLE = intent.Entity("switch.kettle", "чайник", "кухня", "switch")
+CLIMATE = intent.Entity("climate.bedroom", "кондиционер в спальне", "спальня", "climate")
+TEMP = intent.Entity("sensor.temp_living", "температура в гостиной", "гостиная", "sensor")
+MOVIE = intent.Entity("script.movie_night", "режим кино", None, "script")
+COZY = intent.Entity("scene.cozy", "уютно", None, "scene")
+ENTITIES = [KITCHEN, LIVING, BEDROOM, BATH, HALL, SHELVES, KETTLE, CLIMATE, TEMP, MOVIE, COZY]
+
+
+def test_parse_single_call():
+    text = '<start_function_call>call:set_device_state{"entity_id":"light.kitchen","service":"turn_on"}<end_function_call>'
+    assert intent.parse_calls(text) == [
+        intent.Action("set_device_state", {"entity_id": "light.kitchen", "service": "turn_on"})
+    ]
+
+
+def test_parse_two_calls_in_one_answer():
+    text = (
+        '<start_function_call>call:set_device_state{"entity_id":"light.kitchen","service":"turn_off"}<end_function_call>'
+        '<start_function_call>call:set_device_state{"entity_id":"cover.curtains","service":"close"}<end_function_call>'
+    )
+    calls = intent.parse_calls(text)
+    assert [call.name for call in calls] == ["set_device_state", "set_device_state"]
+    assert calls[1].arguments["service"] == "close"
+
+
+def test_parse_gemma_escape_format():
+    text = ("<start_function_call>call:set_device_state{entity_id:<escape>light.kitchen<escape>,"
+            "service:<escape>turn_on<escape>}<end_function_call>")
+    assert intent.parse_calls(text) == [
+        intent.Action("set_device_state", {"entity_id": "light.kitchen", "service": "turn_on"})
+    ]
+
+
+def test_parse_numbers_in_escape_format():
+    text = '<start_function_call>call:set_brightness{entity_id:<escape>light.shelves<escape>,value:40}<end_function_call>'
+    assert intent.parse_calls(text) == [intent.Action("set_brightness", {"entity_id": "light.shelves", "value": 40})]
+
+
+def test_parse_without_closing_tag():
+    text = '<start_function_call>call:set_device_state{"entity_id":"light.kitchen","service":"turn_on"}'
+    assert intent.parse_calls(text)[0].arguments["service"] == "turn_on"
+
+
+async def test_embedded_server_is_asked_for_url():
+    if True:
+        agent, services = make_agent(ENTITIES)
+        ensured = []
+
+        class FakeLlama:
+            async def ensure(self):
+                ensured.append(True)
+                return "http://127.0.0.1:4242"
+
+        agent._llama = FakeLlama()
+        with patch.object(
+            agent._client,
+            "async_chat",
+            AsyncMock(return_value={"content": "", "tool_calls": [
+                {"function": {"name": "set_device_state", "arguments": {"entity_id": "light.kitchen", "service": "turn_on"}}}]}),
+        ) as chat:
+            await agent.async_process(SimpleNamespace(text="включи свет на кухне", language="ru",
+                                                      conversation_id="c1", context=None))
+        assert ensured and chat.await_args.args[0] == "http://127.0.0.1:4242"
+        assert services.calls == [("light", "turn_on", {"entity_id": "light.kitchen"})]
+
+
+def test_parse_ignores_truncated_call():
+    assert intent.parse_calls("<start_function_call>call:set_device_state{entity_id:") == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://127.0.0.1:8080", "http://localhost:8080/v1", "http://local-llm:8080", "http://192.168.0.205:8091"],
+)
+def test_local_urls_are_allowed(url):
+    assert intent.ensure_local_url(url) == url
+
+
+@pytest.mark.parametrize("url", ["https://api.openai.com/v1", "http://8.8.8.8:8080", "http://example.com"])
+def test_remote_urls_are_refused(url):
+    with pytest.raises(ValueError):
+        intent.ensure_local_url(url)
+
+
+def test_prompt_lists_devices_areas_scripts_and_scenes():
+    prompt = intent.system_prompt(ENTITIES)
+    assert "свет на кухне — light.kitchen" in prompt
+    assert "дом" in prompt and "гостиная" in prompt
+    assert "режим кино — script.movie_night" in prompt
+    assert "уютно — scene.cozy" in prompt
+
+
+def test_tools_are_narrowed_to_existing_entities():
+    tools = {tool["function"]["name"]: tool["function"] for tool in intent.openai_tools(intent.tools_schema(ENTITIES))}
+    assert "run_script" in tools and "activate_scene" in tools
+    lights = tools["set_brightness"]["parameters"]["properties"]["entity_id"]["enum"]
+    assert "light.kitchen" in lights
+    assert "switch.kettle" not in lights
+    assert tools["run_script"]["parameters"]["properties"]["script_id"]["enum"] == ["script.movie_night"]
+
+
+def test_tools_omit_scripts_when_there_are_none():
+    names = [tool["function"]["name"] for tool in intent.openai_tools(intent.tools_schema([KITCHEN, TEMP]))]
+    assert "run_script" not in names and "activate_scene" not in names
+    assert "set_device_state" in names
+
+
+def test_brightness_step_is_relative_and_clamped():
+    assert intent.brightness_from_step(40, 20) == 60
+    assert intent.brightness_from_step(40, -20) == 20
+    assert intent.brightness_from_step(10, -50) == 1
+    assert intent.brightness_from_step(90, 50) == 100
+    assert intent.brightness_from_step(None, 0) == 50
+
+
+def test_color_arguments():
+    assert intent.color_kwargs("red") == {"rgb_color": [255, 0, 0]}
+    assert intent.color_kwargs("warm") == {"color_temp_kelvin": 2200}
+
+
+def test_status_speech():
+    state = SimpleNamespace(
+        entity_id="sensor.temp_living",
+        domain="sensor",
+        name="температура в гостиной",
+        state="21.5",
+        attributes={"unit_of_measurement": "°C"},
+    )
+    assert intent.state_speech(state) == "температура в гостиной: 21,5 °C"
+
+
+def test_summary_lists_devices_that_are_on():
+    states = [
+        SimpleNamespace(name="свет в спальне", state="on"),
+        SimpleNamespace(name="свет в ванной", state="off"),
+    ]
+    assert intent.summarize_states(states) == "Включено: свет в спальне."
+    assert intent.summarize_states([SimpleNamespace(name="чайник", state="off")]) == "Всё выключено."
+
+
+class FakeStates:
+    """States registry with just enough surface for the agent."""
+
+    def __init__(self, entities: list[intent.Entity]) -> None:
+        self._items = {
+            entity.entity_id: SimpleNamespace(
+                entity_id=entity.entity_id,
+                domain=entity.domain,
+                name=entity.name,
+                state="off",
+                attributes={"friendly_name": entity.name},
+            )
+            for entity in entities
+        }
+
+    def async_all(self, domains=None):
+        items = list(self._items.values())
+        if domains:
+            return [item for item in items if item.domain in domains]
+        return items
+
+    def get(self, entity_id):
+        return self._items.get(entity_id)
+
+
+class FakeServices:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict]] = []
+
+    async def async_call(self, domain, service, data, blocking=True):
+        self.calls.append((domain, service, data))
+
+
+def make_agent(entities: list[intent.Entity]) -> tuple[LocalVoiceIntentAgent, FakeServices]:
+    hass = SimpleNamespace(
+        states=FakeStates(entities),
+        services=FakeServices(),
+        data={},
+    )
+    entry = SimpleNamespace(entry_id="test")
+    settings = IntentSettings(url="http://127.0.0.1:8080", model="functiongemma-ha-ru", timeout=5)
+    with patch("custom_components.local_voice.conversation.async_get_clientsession", return_value=None):
+        agent = LocalVoiceIntentAgent(hass, entry, settings, entities_provider=lambda: entities)  # type: ignore[arg-type]
+    return agent, hass.services
+
+
+def speech_of(result: Any) -> str:
+    """IntentResponse.speech is {"plain": {"speech": ...}} in current Home Assistant."""
+    speech = result.response.speech
+    if isinstance(speech, dict):
+        return str(speech.get("plain", {}).get("speech", ""))
+    return str(speech)
+
+
+async def run(agent: LocalVoiceIntentAgent, text: str, answer: dict[str, Any] | None = None,
+              error: Exception | None = None) -> str:
+    """Feed the agent one canned answer from the model and return its speech."""
+    chat = AsyncMock(side_effect=error) if error else AsyncMock(
+        return_value=answer or {"tool_calls": [], "content": ""})
+    with patch.object(agent._client, "async_chat", chat):
+        result = await agent.async_process(
+            SimpleNamespace(text=text, language="ru", conversation_id="c1", context=None)  # type: ignore[arg-type]
+        )
+    return speech_of(result)
+
+
+async def test_turn_on_single_device():
+    agent, services = make_agent(ENTITIES)
+    with patch.object(
+        agent._client,
+        "async_chat",
+        AsyncMock(
+            return_value={
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "set_device_state", "arguments": '{"entity_id":"light.kitchen","service":"turn_on"}'}}
+                ],
+            }
+        ),
+    ):
+        result = await agent.async_process(SimpleNamespace(text="включи свет на кухне", language="ru",
+                                                          conversation_id="c1", context=None))
+    assert services.calls == [("light", "turn_on", {"entity_id": "light.kitchen"})]
+    assert "Включил" in speech_of(result)
+
+
+async def test_whole_house_turns_every_light_off():
+    agent, services = make_agent(ENTITIES)
+    with patch.object(
+        agent._client,
+        "async_chat",
+        AsyncMock(
+            return_value={
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "set_device_state",
+                                  "arguments": {"area": "дом", "entity_id": "all", "service": "turn_off"}}}
+                ],
+            }
+        ),
+    ):
+        await agent.async_process(SimpleNamespace(text="выключи весь свет в доме", language="ru",
+                                                  conversation_id="c1", context=None))
+    lights = {call[2]["entity_id"] for call in services.calls}
+    assert lights == {"light.kitchen", "light.living_room", "light.bedroom", "light.bathroom",
+                      "light.hallway", "light.shelves"}
+    assert all(call[1] == "turn_off" for call in services.calls)
+
+
+async def test_brightness_step_uses_current_level():
+    agent, services = make_agent(ENTITIES)
+    agent.hass.states._items["light.kitchen"].attributes["brightness"] = 102  # 40 %  # type: ignore[attr-defined]
+    agent.hass.states._items["light.kitchen"].state = "on"  # type: ignore[attr-defined]
+    with patch.object(
+        agent._client,
+        "async_chat",
+        AsyncMock(
+            return_value={
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "set_brightness", "arguments": {"entity_id": "light.kitchen", "step": 20}}}
+                ],
+            }
+        ),
+    ):
+        await agent.async_process(SimpleNamespace(text="светлее на кухне", language="ru", conversation_id="c1", context=None))
+    assert services.calls == [("light", "turn_on", {"entity_id": "light.kitchen", "brightness_pct": 60})]
+
+
+async def test_scene_and_script_are_different_services():
+    agent, services = make_agent(ENTITIES)
+    with patch.object(
+        agent._client,
+        "async_chat",
+        AsyncMock(
+            return_value={
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "run_script", "arguments": {"script_id": "script.movie_night"}}},
+                    {"function": {"name": "activate_scene", "arguments": {"scene_id": "scene.cozy"}}},
+                ],
+            }
+        ),
+    ):
+        await agent.async_process(SimpleNamespace(text="запусти кино и включи уютно", language="ru",
+                                                  conversation_id="c1", context=None))
+    assert services.calls == [
+        ("script", "turn_on", {"entity_id": "script.movie_night"}),
+        ("scene", "turn_on", {"entity_id": "scene.cozy"}),
+    ]
+
+
+async def test_last_entity_memory():
+    agent, services = make_agent(ENTITIES)
+    answers = [
+        {"content": "", "tool_calls": [{"function": {"name": "set_device_state",
+                                                     "arguments": {"entity_id": "light.kitchen", "service": "turn_on"}}}]},
+        {"content": "", "tool_calls": [{"function": {"name": "set_device_state",
+                                                     "arguments": {"entity_id": "last", "service": "turn_off"}}}]},
+    ]
+    with patch.object(agent._client, "async_chat", AsyncMock(side_effect=answers)):
+        await agent.async_process(SimpleNamespace(text="включи свет на кухне", language="ru", conversation_id="c1", context=None))
+        await agent.async_process(SimpleNamespace(text="выключи его", language="ru", conversation_id="c1", context=None))
+    assert services.calls[-1] == ("light", "turn_off", {"entity_id": "light.kitchen"})
+
+
+async def test_delayed_command_is_scheduled():
+    agent, services = make_agent(ENTITIES)
+    scheduled = []
+    answer = {"content": "", "tool_calls": [{"function": {"name": "set_device_state", "arguments": {
+        "entity_id": "light.kitchen", "service": "turn_off", "delay_min": 10}}}]}
+    with patch("custom_components.local_voice.conversation.async_call_later",
+               lambda hass, delay, cb: scheduled.append((delay, cb))):
+        speech = await run(agent, "выключи свет на кухне через 10 минут", answer=answer)
+    assert scheduled and scheduled[0][0] == 600
+    assert services.calls == []
+    assert "через 10 мин" in speech
+
+
+async def test_status_question_is_answered_with_state():
+    agent, _ = make_agent(ENTITIES)
+    agent.hass.states._items["sensor.temp_living"].state = "21.5"  # type: ignore[attr-defined]
+    agent.hass.states._items["sensor.temp_living"].attributes["unit_of_measurement"] = "°C"  # type: ignore[attr-defined]
+    answer = {"content": "", "tool_calls": [{"function": {"name": "get_device_status",
+                                                          "arguments": {"entity_id": "sensor.temp_living"}}}]}
+    speech = await run(agent, "какая температура в гостиной", answer=answer)
+    assert "21,5" in speech
+
+
+async def test_unreachable_model_is_reported():
+    agent, services = make_agent(ENTITIES)
+    from custom_components.local_voice.conversation import LocalLlamaError
+
+    speech = await run(agent, "включи свет на кухне", error=LocalLlamaError("down"))
+    assert speech == "Модель недоступна."
+    assert services.calls == []

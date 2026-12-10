@@ -3,7 +3,7 @@
   "name": "Local Voice",
   "codeowners": ["@davnozdu"],
   "config_flow": true,
-  "dependencies": ["stt", "tts"],
+  "dependencies": ["stt", "tts", "conversation"],
   "documentation": "https://github.com/davnozdu/hass-local-voice",
   "integration_type": "service",
   "iot_class": "local_push",

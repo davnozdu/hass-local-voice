@@ -9,6 +9,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -16,6 +17,7 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
 )
 
 from .const import (
@@ -26,6 +28,11 @@ from .const import (
     CONF_ASR_LANGUAGE,
     CONF_ASR_MODE,
     CONF_SPEED,
+    CONF_INTENT_EMBEDDED,
+    CONF_INTENT_ENABLED,
+    CONF_INTENT_MODEL,
+    CONF_INTENT_TIMEOUT,
+    CONF_INTENT_URL,
     CONF_THREADS,
     CONF_VOICE,
     DEFAULTS,
@@ -65,6 +72,13 @@ def settings_schema(current: dict[str, Any]) -> vol.Schema:
             vol.Required(CONF_THREADS, default=values[CONF_THREADS]): NumberSelector(
                 NumberSelectorConfig(min=1, max=8, step=1, mode=NumberSelectorMode.BOX)
             ),
+            vol.Required(CONF_INTENT_ENABLED, default=values[CONF_INTENT_ENABLED]): BooleanSelector(),
+            vol.Required(CONF_INTENT_EMBEDDED, default=values[CONF_INTENT_EMBEDDED]): BooleanSelector(),
+            vol.Required(CONF_INTENT_URL, default=values[CONF_INTENT_URL]): TextSelector(),
+            vol.Required(CONF_INTENT_MODEL, default=values[CONF_INTENT_MODEL]): TextSelector(),
+            vol.Required(CONF_INTENT_TIMEOUT, default=values[CONF_INTENT_TIMEOUT]): NumberSelector(
+                NumberSelectorConfig(min=1, max=60, step=1, mode=NumberSelectorMode.BOX)
+            ),
         }
     )
 
@@ -75,6 +89,10 @@ def clean(user_input: dict[str, Any]) -> dict[str, Any]:
         **user_input,
         CONF_SPEED: round(float(user_input[CONF_SPEED]), 2),
         CONF_THREADS: int(user_input[CONF_THREADS]),
+        CONF_INTENT_ENABLED: bool(user_input[CONF_INTENT_ENABLED]),
+        CONF_INTENT_EMBEDDED: bool(user_input[CONF_INTENT_EMBEDDED]),
+        CONF_INTENT_URL: "embedded" if user_input[CONF_INTENT_EMBEDDED] else user_input[CONF_INTENT_URL],
+        CONF_INTENT_TIMEOUT: int(user_input[CONF_INTENT_TIMEOUT]),
     }
 
 
