@@ -1,7 +1,9 @@
 name: llama-server
 
-# Собираем статический llama-server под Alpine (musl) для встроенного режима интеграции:
+# Статический llama-server под Alpine (musl) для встроенного режима интеграции:
 # Home Assistant Core живёт на musl, glibc-бинарь там не запустится.
+# Сборка идёт в контейнере, а не через `container:`, потому что JS-экшены
+# (upload-artifact) не работают в Alpine-контейнере на ARM-раннере.
 on:
   workflow_dispatch:
     inputs:
@@ -25,46 +27,47 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: alpine:3.20
+    env:
+      LLAMA_REF: ${{ github.event.inputs.llama_ref || 'master' }}
+      ARCH: ${{ matrix.arch }}
     steps:
-      - name: Зависимости
+      - name: Сборка в Alpine
         run: |
-          apk add --no-cache build-base cmake git linux-headers
+          mkdir -p out
+          docker run --rm -v "$PWD/out:/out" -e LLAMA_REF="$LLAMA_REF" alpine:3.20 sh -c '
+            set -e
+            apk add --no-cache build-base cmake git linux-headers
+            git clone --depth 1 --branch "$LLAMA_REF" https://github.com/ggml-org/llama.cpp src
+            cmake -S src -B src/build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DGGML_BACKEND_DL=OFF \
+              -DLLAMA_CURL=OFF \
+              -DGGML_NATIVE=OFF \
+              -DGGML_OPENMP=OFF \
+              -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+            cmake --build src/build --target llama-server -j"$(nproc)"
+            cp src/build/bin/llama-server /out/llama-server
+            ldd /out/llama-server || true
+            /out/llama-server --version
+          '
 
-      - name: Исходники llama.cpp
+      - name: Проверка, что бинарь не тянет лишних библиотек
         run: |
-          git clone --depth 1 --branch "${{ github.event.inputs.llama_ref || 'master' }}" \
-            https://github.com/ggml-org/llama.cpp src
-
-      - name: Сборка
-        working-directory: src
-        run: |
-          cmake -S . -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_BACKEND_DL=OFF \
-            -DLLAMA_CURL=OFF \
-            -DGGML_NATIVE=OFF \
-            -DGGML_OPENMP=OFF \
-            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
-          cmake --build build --target llama-server -j"$(nproc)"
-
-      - name: Проверка, что библиотек не требует
-        working-directory: src
-        run: |
-          cp build/bin/llama-server /tmp/llama-server
-          ldd /tmp/llama-server || true
-          /tmp/llama-server --version
+          file out/llama-server
+          size=$(stat -c%s out/llama-server)
+          echo "размер: $size байт"
+          test "$size" -gt 5000000
 
       - uses: actions/upload-artifact@v4
         with:
           name: llama-server-${{ matrix.arch }}
-          path: src/build/bin/llama-server
+          path: out/llama-server
           if-no-files-found: error
 
       - name: Приложить к релизу
         if: startsWith(github.ref, 'refs/tags/bin-v')
         uses: softprops/action-gh-release@v2
         with:
-          files: src/build/bin/llama-server
+          files: out/llama-server
           asset-name: llama-server-${{ matrix.arch }}
