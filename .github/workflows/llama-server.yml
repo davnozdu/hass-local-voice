@@ -45,6 +45,11 @@ jobs:
               -DLLAMA_CURL=OFF \
               -DGGML_NATIVE=OFF \
               -DGGML_OPENMP=OFF \
+              -DGGML_AVX=OFF \
+              -DGGML_AVX2=OFF \
+              -DGGML_AVX512=OFF \
+              -DGGML_FMA=OFF \
+              -DGGML_F16C=OFF \
               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
             cmake --build src/build --target llama-server llama-quantize llama-export-lora -j"$(nproc)"
             mkdir -p /out/bin
