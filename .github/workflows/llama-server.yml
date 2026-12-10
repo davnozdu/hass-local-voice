@@ -46,28 +46,31 @@ jobs:
               -DGGML_NATIVE=OFF \
               -DGGML_OPENMP=OFF \
               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
-            cmake --build src/build --target llama-server -j"$(nproc)"
-            cp src/build/bin/llama-server /out/llama-server
-            ldd /out/llama-server || true
-            /out/llama-server --version
+            cmake --build src/build --target llama-server llama-quantize llama-export-lora -j"$(nproc)"
+            mkdir -p /out/bin
+            cp src/build/bin/llama-server src/build/bin/llama-quantize src/build/bin/llama-export-lora /out/bin/
+            cd /out/bin && tar czf /out/llama-tools.tar.gz llama-server llama-quantize llama-export-lora
+            ldd llama-server || true
+            ./llama-server --version
           '
 
       - name: Проверка, что бинарь не тянет лишних библиотек
         run: |
-          file out/llama-server
-          size=$(stat -c%s out/llama-server)
+          file out/bin/llama-server
+          size=$(stat -c%s out/bin/llama-server)
           echo "размер: $size байт"
           test "$size" -gt 5000000
+          tar tzf out/llama-tools.tar.gz
 
       - uses: actions/upload-artifact@v4
         with:
-          name: llama-server-${{ matrix.arch }}
-          path: out/llama-server
+          name: llama-tools-${{ matrix.arch }}
+          path: out/llama-tools.tar.gz
           if-no-files-found: error
 
       - name: Приложить к релизу
         if: startsWith(github.ref, 'refs/tags/bin-v')
         uses: softprops/action-gh-release@v2
         with:
-          files: out/llama-server
-          asset-name: llama-server-${{ matrix.arch }}
+          files: out/llama-tools.tar.gz
+          asset-name: llama-tools-${{ matrix.arch }}.tar.gz
