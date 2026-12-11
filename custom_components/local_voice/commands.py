@@ -69,7 +69,13 @@ def _loose_dict(body: str) -> dict[str, Any]:
         result[key] = value.strip('"').strip("'")
     return result
 
-DOMAINS = ("light", "switch", "climate", "cover", "media_player", "sensor", "script", "scene")
+DOMAINS = ("light", "switch", "climate", "cover", "media_player", "sensor", "script", "scene", "weather")
+WEATHER_RU = {
+    "sunny": "солнечно", "clear-night": "ясно", "cloudy": "облачно", "partlycloudy": "переменная облачность",
+    "rainy": "дождь", "pouring": "ливень", "snowy": "снег", "snowy-rainy": "мокрый снег", "fog": "туман",
+    "windy": "ветрено", "windy-variant": "ветрено", "hail": "град", "lightning": "гроза",
+    "lightning-rainy": "гроза с дождём", "exceptional": "необычная погода",
+}
 CONTROLLABLE = ("light", "switch", "climate", "cover", "media_player")
 SENSOR_KINDS = {"temperature": "temp", "humidity": "humidity", "carbon_dioxide": "co2"}
 TEMP_UNITS = {"°C": "градуса", "°F": "градуса"}
@@ -321,6 +327,12 @@ def state_speech(state: Any) -> str:
     if domain == "sensor":
         value = state.state.replace(".", ",")
         return f"{name}: {value} {unit}".strip()
+    if domain == "weather":
+        temperature = state.attributes.get("temperature")
+        text = WEATHER_RU.get(state.state, state.state)
+        if temperature is not None:
+            return f"Сейчас {text}, {str(temperature).replace('.', ',')} градусов."
+        return f"Сейчас {text}."
     if domain == "climate":
         current = state.attributes.get("current_temperature")
         target = state.attributes.get("temperature")

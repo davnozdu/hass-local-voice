@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from datetime import timedelta
 from pathlib import Path
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from homeassistant.helpers import intent as intent_helper
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CLOUD_TIMEOUT,
@@ -45,6 +47,7 @@ from .const import (
     MODELS_DIR,
 )
 from .fast_path import match as fast_match
+from .general import QA_SYSTEM, clock_answer, is_general_question
 from .learned import (
     REVIEW_SYSTEM,
     LearnedStore,
@@ -134,6 +137,7 @@ class LocalLlamaClient:
         send_tools: bool = False,
         max_tokens: int = 160,
         logprobs: bool = False,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model or self._settings.model,
@@ -151,6 +155,9 @@ class LocalLlamaClient:
             payload["tools"] = tools
         if logprobs:
             payload["logprobs"] = True
+        if reasoning_effort:
+            # Thinking models would spend the whole token budget on reasoning and answer nothing.
+            payload["reasoning_effort"] = reasoning_effort
         try:
             async with asyncio.timeout(timeout or self._settings.timeout):
                 response = await self._session.post(
@@ -224,12 +231,11 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         fast = fast_match(user_input.text, entities) if self._settings.fast else None
         if fast:
             _LOGGER.debug("fast path: %s", user_input.text)
-            speech = await self._async_execute(user_input.conversation_id, fast, entities)
-            intent_response = intent_helper.IntentResponse(language=user_input.language)
-            intent_response.async_set_speech(speech)
-            return conversation.ConversationResult(
-                response=intent_response, conversation_id=user_input.conversation_id
-            )
+            speech, ok = await self._execute_checked(user_input.conversation_id, fast, entities)
+            if ok or len(fast) > 1:
+                return self._result(user_input, speech)
+            # Одна команда и она не сработала — ничего не изменилось, пусть решает модель.
+            _LOGGER.debug("fast path did not run, passing on: %s", user_input.text)
 
         # Ступень 1b: готовые сценарии, выученные из прошлых удачных срабатываний.
         learned = self._store.lookup(user_input.text, entities)
@@ -239,6 +245,13 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
             return self._result(user_input, speech)
 
         started = asyncio.get_running_loop().time()
+
+        # Не команда дому: время и дата — локально, остальные вопросы — прямо в облако.
+        clock = clock_answer(user_input.text, dt_util.now())
+        if clock:
+            return self._result(user_input, clock)
+        if is_general_question(user_input.text, entities):
+            return self._result(user_input, await self._answer_general(user_input.text))
 
         def remaining() -> float:
             return TOTAL_BUDGET - (asyncio.get_running_loop().time() - started)
@@ -344,6 +357,30 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         _LOGGER.info("learned cache review: removed %d, confirmed %d, dropped %d", removed, kept, dropped)
         return removed, kept, dropped
 
+    async def _answer_general(self, text: str) -> str:
+        """Plain Q&A in the cloud. Only the phrase leaves the house; the answer is never an action."""
+        settings = self._settings
+        if not settings.cloud_ready:
+            return "Не смог ответить."
+        _LOGGER.info("general question, asking the cloud")
+        try:
+            message = await self._client.async_chat(
+                settings.cloud_url.rstrip("/"),
+                QA_SYSTEM,
+                text,
+                [],
+                model=settings.cloud_model,
+                headers={"Authorization": f"Bearer {settings.cloud_key}"},
+                timeout=min(CLOUD_TIMEOUT, TOTAL_BUDGET),
+                max_tokens=160,
+                reasoning_effort="none",
+            )
+        except LocalLlamaError as err:
+            _LOGGER.warning("cloud question: %s", err)
+            return "Не смог ответить."
+        answer = re.sub(r"[*#`_>]+", "", str(message.get("content") or "")).strip()
+        return answer[:400] if answer else "Не смог ответить."
+
     async def _ask_cloud(
         self, system: str, text: str, tools: list[dict[str, Any]], entities: list[Entity], budget: float
     ) -> list[Action]:
@@ -364,6 +401,7 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
                 headers={"Authorization": f"Bearer {settings.cloud_key}"},
                 timeout=min(CLOUD_TIMEOUT, budget),
                 send_tools=True,
+                reasoning_effort="none",
             )
         except LocalLlamaError as err:
             _LOGGER.warning("cloud model: %s", err)

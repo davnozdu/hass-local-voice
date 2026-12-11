@@ -521,3 +521,69 @@ async def test_cloud_skipped_when_local_used_up_the_budget():
             SimpleNamespace(text="сделай уютно", language="ru", conversation_id="c1", context=None)  # type: ignore[arg-type]
         ))
     assert speech == "Не смог выполнить команду." and calls == [None]
+
+
+# --- вопросы не про дом: время локально, остальное прямо в облако --------------------------
+
+from datetime import datetime  # noqa: E402
+
+from custom_components.local_voice import fast_path  # noqa: E402
+from custom_components.local_voice.general import clock_answer, is_general_question  # noqa: E402
+
+
+def test_general_question_detection():
+    assert is_general_question("Какая погода завтра?", ENTITIES)
+    assert is_general_question("кто такой Эйнштейн", ENTITIES)
+    assert is_general_question("расскажи анекдот", ENTITIES)
+    # commands and questions about own devices are not general questions
+    assert not is_general_question("выключи свет на кухне", ENTITIES)
+    assert not is_general_question("какая температура в гостиной", ENTITIES)
+    assert not is_general_question("сделай уютно", ENTITIES)
+
+
+def test_clock_is_local():
+    now = datetime(2026, 12, 11, 9, 5)
+    assert clock_answer("сколько времени", now) == "Сейчас 9:05."
+    assert clock_answer("какое сегодня число", now) == "Сегодня 11 декабря."
+    assert clock_answer("какой сегодня день", now) == "Сегодня пятница."
+    assert clock_answer("включи свет", now) is None
+
+
+def test_weather_now_uses_local_entity_but_forecast_does_not():
+    weather = intent.Entity("weather.home", "Дом", None, "weather")
+    ents = [*ENTITIES, weather]
+    now = fast_path.match("какая погода", ents)
+    assert now and now[0].arguments["entity_id"] == "weather.home"
+    assert fast_path.match("какая погода завтра", ents) is None
+    assert fast_path.match("какая погода", ENTITIES) is None  # no local source
+
+
+async def test_weather_question_goes_straight_to_cloud_without_local_model():
+    agent, services = cloud_agent()
+    answer = {"content": "Завтра облачно, около пяти градусов."}
+    speech, chat = await run_chain(agent, {"content": "", "tool_calls": []}, answer)
+    chat.reset_mock()
+
+    def side(url, system, user, tools, **kwargs):
+        assert kwargs.get("model") and tools == [] and "Устройства" not in system  # cloud only, no device list
+        assert kwargs.get("reasoning_effort") == "none"
+        return answer
+
+    chat = AsyncMock(side_effect=side)
+    with patch.object(agent._client, "async_chat", chat):
+        result = await agent.async_process(
+            SimpleNamespace(text="какая погода завтра", language="ru", conversation_id="c1", context=None)  # type: ignore[arg-type]
+        )
+    assert speech_of(result) == "Завтра облачно, около пяти градусов."
+    assert chat.await_count == 1 and services.calls == []
+
+
+async def test_general_question_without_cloud_does_not_reach_the_device_model():
+    agent, _ = cloud_agent(ready=False)
+    speech, chat = await run_chain(agent, GOOD, GOOD)  # would execute if it reached the model
+    chat.reset_mock()
+    with patch.object(agent._client, "async_chat", AsyncMock()) as chat:
+        result = await agent.async_process(
+            SimpleNamespace(text="кто такой Эйнштейн", language="ru", conversation_id="c1", context=None)  # type: ignore[arg-type]
+        )
+    assert speech_of(result) == "Не смог ответить." and chat.await_count == 0
