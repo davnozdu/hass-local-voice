@@ -108,7 +108,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: LocalVoiceConfigEntry) -
                 llama = None
 
     entry.runtime_data = LocalVoiceData(settings, asr, tts_bin, directory / MODEL_TTS.name, llama)
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        # Setup failed halfway: stop the child processes, otherwise they outlive the entry.
+        await asr.stop()
+        if llama is not None:
+            await llama.stop()
+        raise
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
 
@@ -117,9 +124,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: LocalVoiceConfigEntry) 
     """Remove the entities and stop the recognizer."""
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
-        await entry.runtime_data.asr.stop()
-        if entry.runtime_data.llama is not None:
-            await entry.runtime_data.llama.stop()
+        try:
+            await entry.runtime_data.asr.stop()
+        finally:
+            if entry.runtime_data.llama is not None:
+                await entry.runtime_data.llama.stop()
     return unloaded
 
 

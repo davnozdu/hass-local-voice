@@ -68,6 +68,10 @@ class AsrServer:
         except TimeoutError as err:
             await self._kill()
             raise EngineError("Speech recognition model did not load in time") from err
+        except BaseException:
+            # Cancelled while loading: do not leave an orphan process behind.
+            await self._kill()
+            raise
         if not line.startswith("READY"):
             await self._kill()
             raise EngineError(f"Speech recognition did not start: {line or 'no output'}")
@@ -122,6 +126,10 @@ class AsrServer:
                     if attempt == 2:
                         raise EngineError(f"Speech recognition failed: {err}") from err
                     LOGGER.warning("Restarting speech recognition after error: %s", err)
+                except asyncio.CancelledError:
+                    # An unread answer would be taken for the next request's: drop the process.
+                    await self._kill()
+                    raise
         raise EngineError("Speech recognition failed")
 
     async def _request(self, pcm: bytes, languages: str, beam: int) -> str:
@@ -171,6 +179,12 @@ async def synthesize(
             proc.kill()
             await proc.wait()
             raise EngineError("Speech synthesis timed out") from exc
+        except BaseException:
+            # Cancelled: never leave the synthesizer running.
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
         if proc.returncode != 0:
             tail = err.decode("utf-8", "replace").strip().splitlines()[-1:] or ["no output"]
             raise EngineError(f"Speech synthesis failed: {tail[0]}")

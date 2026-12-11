@@ -42,8 +42,12 @@ def _unpack(gz_path: Path, model: ModelFile, target: Path) -> None:
     if model.gz_sha256 and _sha256(gz_path) != model.gz_sha256:
         raise ModelError(f"{model.name}: checksum of the download does not match")
     tmp = target.with_name(target.name + ".part")
-    with gzip.open(gz_path, "rb") as src, tmp.open("wb") as dst:
-        shutil.copyfileobj(src, dst, CHUNK)
+    try:
+        with gzip.open(gz_path, "rb") as src, tmp.open("wb") as dst:
+            shutil.copyfileobj(src, dst, CHUNK)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     if model.sha256 and _sha256(tmp) != model.sha256:
         tmp.unlink(missing_ok=True)
         raise ModelError(f"{model.name}: checksum of the unpacked model does not match")

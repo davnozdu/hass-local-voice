@@ -88,18 +88,24 @@ class LlamaServer:
             "--log-colors", "off",
         ]
         LOGGER.info("Starting intent model on %s", self.port)
-        self._proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-            stdin=asyncio.subprocess.DEVNULL,
-        )
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                stdin=asyncio.subprocess.DEVNULL,
+            )
+        except OSError as err:
+            raise LlamaError(f"cannot start model server: {err}") from err
         self._stderr_task = asyncio.create_task(self._log_stderr(self._proc))
         try:
             await self._wait_healthy()
         except (TimeoutError, LlamaError) as err:
             await self._kill()
             raise LlamaError(str(err)) from err
+        except BaseException:
+            await self._kill()
+            raise
 
     async def _wait_healthy(self) -> None:
         deadline = asyncio.get_running_loop().time() + START_TIMEOUT

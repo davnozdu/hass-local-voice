@@ -203,7 +203,7 @@ def make_agent(entities: list[intent.Entity]) -> tuple[LocalVoiceIntentAgent, Fa
         data={},
     )
     entry = SimpleNamespace(entry_id="test")
-    settings = IntentSettings(url="http://127.0.0.1:8080", model="functiongemma-ha-ru", timeout=5)
+    settings = IntentSettings(url="http://127.0.0.1:8080", model="functiongemma-ha-ru", timeout=5, fast=False)
     with patch("custom_components.local_voice.conversation.async_get_clientsession", return_value=None):
         agent = LocalVoiceIntentAgent(hass, entry, settings, entities_provider=lambda: entities)  # type: ignore[arg-type]
     return agent, hass.services

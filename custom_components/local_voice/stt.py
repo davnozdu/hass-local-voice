@@ -101,7 +101,7 @@ class LocalVoiceSTT(SpeechToTextEntity):
                 recognition_languages(settings[CONF_ASR_LANGUAGE]),
                 ASR_BEAM.get(settings[CONF_ASR_MODE], 4),
             )
-        except EngineError as err:
+        except (EngineError, OSError) as err:
             LOGGER.error("%s", err)
             return SpeechResult(None, SpeechResultState.ERROR)
         return SpeechResult(text, SpeechResultState.SUCCESS)

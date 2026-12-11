@@ -12,15 +12,15 @@ import aiohttp
 
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_ENTITY_ID, MATCH_ALL
+from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import intent as intent_helper
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
-from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_INTENT_ENABLED,
@@ -30,6 +30,8 @@ from .const import (
     DEFAULTS,
     DOMAIN,
 )
+from .fast_path import match as fast_match
+from .llama import LlamaError
 from .commands import (
     COVER_SERVICES,
     MEDIA_SERVICES,
@@ -52,6 +54,7 @@ _LOGGER = logging.getLogger(__name__)
 
 AGENT_ID = f"{DOMAIN}.intent"
 MAX_HISTORY = 1
+MAX_REMEMBERED = 64
 
 
 @dataclass
@@ -61,6 +64,7 @@ class IntentSettings:
     url: str
     model: str
     timeout: int
+    fast: bool = True
 
 
 class LocalLlamaError(Exception):
@@ -96,9 +100,12 @@ class LocalLlamaClient:
                 body = await response.json(content_type=None)
         except (TimeoutError, aiohttp.ClientError) as err:
             raise LocalLlamaError(f"model did not answer: {err}") from err
-        if not isinstance(body, dict) or "choices" not in body:
+        if response.status != 200:
+            raise LocalLlamaError(f"model answered HTTP {response.status}: {str(body)[:200]}")
+        choices = body.get("choices") if isinstance(body, dict) else None
+        if not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
             raise LocalLlamaError(f"unexpected answer: {str(body)[:200]}")
-        return body["choices"][0]["message"]
+        return choices[0]["message"]
 
 
 class LocalVoiceIntentAgent(conversation.ConversationEntity):
@@ -124,6 +131,7 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         self._llama = llama
         self._client = LocalLlamaClient(hass, settings)
         self._last_entity: dict[str, str] = {}
+        self._pending: set[Callable[[], None]] = set()
         self._attr_unique_id = f"{entry.entry_id}_intent"
 
     @property
@@ -136,12 +144,26 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         conversation.async_set_agent(self.hass, self._entry, self)
 
     async def async_will_remove_from_hass(self) -> None:
+        for cancel in list(self._pending):
+            cancel()
+        self._pending.clear()
         conversation.async_unset_agent(self.hass, self._entry)
         await super().async_will_remove_from_hass()
 
     async def async_process(self, user_input: conversation.ConversationInput) -> conversation.ConversationResult:
-        """Handle one phrase."""
+        """Handle one phrase: простой шаблон -> сразу, свободная формулировка -> модель."""
         entities = self._entities()
+
+        fast = fast_match(user_input.text, entities) if self._settings.fast else None
+        if fast:
+            _LOGGER.debug("fast path: %s", user_input.text)
+            speech = await self._async_execute(user_input.conversation_id, fast, entities)
+            intent_response = intent_helper.IntentResponse(language=user_input.language)
+            intent_response.async_set_speech(speech)
+            return conversation.ConversationResult(
+                response=intent_response, conversation_id=user_input.conversation_id
+            )
+
         system = system_prompt(entities)
         tools = openai_tools(tools_schema(entities))
         try:
@@ -149,7 +171,7 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
             if self._llama is not None:
                 url = await self._llama.ensure()
             message = await self._client.async_chat(url, system, user_input.text, tools)
-        except LocalLlamaError as err:
+        except (LocalLlamaError, LlamaError) as err:
             _LOGGER.warning("%s", err)
             intent_response = intent_helper.IntentResponse(language=user_input.language)
             intent_response.async_set_speech("Модель недоступна.")
@@ -221,7 +243,7 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         for action in actions:
             try:
                 spoken.append(await self._async_run(conversation_id, action, entities))
-            except (ValueError, KeyError) as err:
+            except (ValueError, KeyError, TypeError, AttributeError, HomeAssistantError) as err:
                 _LOGGER.debug("bad call %s: %s", action, err)
                 spoken.append("Не понял команду.")
         return " ".join(part for part in spoken if part)
@@ -241,6 +263,13 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         if handler is None:
             raise ValueError(action.name)
         return await handler(conversation_id, action.arguments, entities)
+
+    def _remember(self, conversation_id: str, entity_id: str) -> None:
+        """Remember the last device per conversation, bounded so it cannot grow forever."""
+        self._last_entity.pop(conversation_id, None)
+        self._last_entity[conversation_id] = entity_id
+        while len(self._last_entity) > MAX_REMEMBERED:
+            self._last_entity.pop(next(iter(self._last_entity)))
 
     def _resolve(self, conversation_id: str, arguments: dict[str, Any], entities: list[Entity]) -> list[str]:
         """entity_id / last / area / domain -> concrete entity ids."""
@@ -275,24 +304,45 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         delay = arguments.get("delay_min")
         domain_map = {item.entity_id: item.domain for item in entities}
 
+        done: list[str] = []
+
         async def call() -> None:
             for entity_id in targets:
                 domain = domain_map.get(entity_id, entity_id.split(".", 1)[0])
-                if service in COVER_SERVICES and domain == "cover":
+                if domain == "cover":
+                    # «включи/выключи» для штор — это открыть/закрыть
+                    cover_service = {"turn_on": "open", "turn_off": "close"}.get(service, service)
+                    if cover_service in COVER_SERVICES:
+                        await self.hass.services.async_call(
+                            "cover", COVER_SERVICES[cover_service], {ATTR_ENTITY_ID: entity_id}, blocking=True
+                        )
+                        done.append(entity_id)
+                    continue
+                # «открой/закрой» для света и розеток — это включить/выключить
+                plain = {"open": "turn_on", "close": "turn_off"}.get(service, service)
+                if plain in SERVICES:
                     await self.hass.services.async_call(
-                        "cover", COVER_SERVICES[service], {ATTR_ENTITY_ID: entity_id}, blocking=True
+                        domain, SERVICES[plain], {ATTR_ENTITY_ID: entity_id}, blocking=True
                     )
-                elif service in SERVICES:
-                    await self.hass.services.async_call(
-                        domain, SERVICES[service], {ATTR_ENTITY_ID: entity_id}, blocking=True
-                    )
+                    done.append(entity_id)
 
+        if service not in SERVICES and service not in COVER_SERVICES:
+            return "Не понял команду."
         if delay:
-            async_call_later(self.hass, float(delay) * 60, lambda _now: self.hass.async_create_task(call()))
+            cancel_holder: list[Callable[[], None]] = []
+
+            def fire(_now: Any) -> None:
+                self._pending.discard(cancel_holder[0])
+                self.hass.async_create_task(call())
+
+            cancel_holder.append(async_call_later(self.hass, float(delay) * 60, fire))
+            self._pending.add(cancel_holder[0])
             return f"Выполню через {int(float(delay))} мин."
         await call()
-        self._last_entity[conversation_id] = targets[0]
-        names = [next((i.name for i in entities if i.entity_id == t), t) for t in targets[:3]]
+        if not done:
+            return "Не понял команду."
+        self._remember(conversation_id, done[0])
+        names = [next((i.name for i in entities if i.entity_id == t), t) for t in done[:3]]
         verb = {"turn_on": "Включил", "turn_off": "Выключил", "toggle": "Переключил",
                 "open": "Открыл", "close": "Закрыл"}.get(service, "Готово")
         return f"{verb}: {', '.join(names)}."
@@ -312,7 +362,7 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
             await self.hass.services.async_call(
                 "light", "turn_on", {ATTR_ENTITY_ID: entity_id, "brightness_pct": percent}, blocking=True
             )
-        self._last_entity[conversation_id] = targets[0]
+        self._remember(conversation_id, targets[0])
         return f"Яркость {percent}%."
 
     async def _color(self, conversation_id: str, arguments: dict[str, Any], entities: list[Entity]) -> str:
@@ -322,7 +372,7 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         payload = color_kwargs(arguments["color"])
         for entity_id in targets:
             await self.hass.services.async_call("light", "turn_on", {ATTR_ENTITY_ID: entity_id, **payload}, blocking=True)
-        self._last_entity[conversation_id] = targets[0]
+        self._remember(conversation_id, targets[0])
         return "Готово."
 
     async def _value(self, conversation_id: str, arguments: dict[str, Any], entities: list[Entity]) -> str:
@@ -330,6 +380,7 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         if not targets:
             return "Не нашёл прибор."
         domain_map = {item.entity_id: item.domain for item in entities}
+        changed = False
         for entity_id in targets:
             domain = domain_map.get(entity_id, entity_id.split(".", 1)[0])
             if domain == "climate":
@@ -337,6 +388,7 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
                     await self.hass.services.async_call(
                         "climate", "set_temperature",
                         {ATTR_ENTITY_ID: entity_id, "temperature": float(arguments["value"])}, blocking=True)
+                    changed = True
                 elif arguments.get("step") is not None:
                     state = self.hass.states.get(entity_id)
                     current = state.attributes.get("temperature") if state else None
@@ -345,12 +397,16 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
                     await self.hass.services.async_call(
                         "climate", "set_temperature",
                         {ATTR_ENTITY_ID: entity_id, "temperature": float(current) + float(arguments["step"])}, blocking=True)
+                    changed = True
             elif domain == "cover":
                 if arguments.get("value") is not None:
                     await self.hass.services.async_call(
                         "cover", "set_cover_position",
                         {ATTR_ENTITY_ID: entity_id, "position": int(float(arguments["value"]))}, blocking=True)
-        self._last_entity[conversation_id] = targets[0]
+                    changed = True
+        if not changed:
+            return "Не понял команду."
+        self._remember(conversation_id, targets[0])
         return "Готово."
 
     async def _status(self, conversation_id: str, arguments: dict[str, Any], entities: list[Entity]) -> str:
@@ -363,7 +419,7 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         return summarize_states(pick_status_states(states, kind))
 
     async def _media(self, conversation_id: str, arguments: dict[str, Any], entities: list[Entity]) -> str:
-        service = MEDIA_SERVICES.get(arguments.get("action", ""))
+        service = MEDIA_SERVICES.get(arguments.get("action") or "")
         targets = self._resolve(conversation_id, arguments, entities)
         if not service or not targets:
             return "Не понял."
@@ -372,14 +428,14 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         return "Готово."
 
     async def _script(self, conversation_id: str, arguments: dict[str, Any], entities: list[Entity]) -> str:
-        script_id = arguments.get("script_id", "")
+        script_id = str(arguments.get("script_id") or "")
         if not script_id.startswith("script."):
             return "Не нашёл сценарий."
         await self.hass.services.async_call("script", "turn_on", {ATTR_ENTITY_ID: script_id}, blocking=True)
         return "Запустил сценарий."
 
     async def _scene(self, conversation_id: str, arguments: dict[str, Any], entities: list[Entity]) -> str:
-        scene_id = arguments.get("scene_id", "")
+        scene_id = str(arguments.get("scene_id") or "")
         if not scene_id.startswith("scene."):
             return "Не нашёл сцену."
         await self.hass.services.async_call("scene", "turn_on", {ATTR_ENTITY_ID: scene_id}, blocking=True)
