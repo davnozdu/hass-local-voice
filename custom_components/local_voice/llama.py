@@ -52,6 +52,7 @@ class LlamaServer:
         self._lock = asyncio.Lock()
         self._stderr_task: asyncio.Task | None = None
         self.port: int | None = None
+        self._restart_task: asyncio.Task | None = None
 
     @property
     def url(self) -> str:
@@ -64,6 +65,21 @@ class LlamaServer:
         async with self._lock:
             await self._start()
             return self.url
+
+    @property
+    def alive(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None and self.port is not None
+
+    def ensure_soon(self) -> None:
+        """Restart a dead server in the background; the current phrase must not wait for it."""
+        if self._restart_task is None or self._restart_task.done():
+            self._restart_task = asyncio.create_task(self._restart())
+
+    async def _restart(self) -> None:
+        try:
+            await self.ensure()
+        except LlamaError as err:
+            LOGGER.warning("model server restart failed: %s", err)
 
     async def ensure(self) -> str:
         """Start the server if it died, return its address."""
@@ -144,5 +160,8 @@ class LlamaServer:
 
     async def stop(self) -> None:
         """Stop the model server."""
+        if self._restart_task is not None:
+            self._restart_task.cancel()
+            self._restart_task = None
         async with self._lock:
             await self._kill()

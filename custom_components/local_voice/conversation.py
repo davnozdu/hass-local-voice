@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+from datetime import timedelta
+from pathlib import Path
 from dataclasses import dataclass
 from collections.abc import Callable
 from typing import Any
@@ -20,17 +23,34 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import intent as intent_helper
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
 from .const import (
+    CLOUD_TIMEOUT,
+    LOCAL_MAX_TIMEOUT,
+    MIN_CLOUD_TIME,
+    REVIEW_TIMEOUT,
+    TOTAL_BUDGET,
+    CONF_CLOUD_API_KEY,
+    CONF_CLOUD_ENABLED,
+    CONF_CLOUD_MODEL,
+    CONF_CLOUD_URL,
     CONF_INTENT_ENABLED,
     CONF_INTENT_MODEL,
     CONF_INTENT_TIMEOUT,
     CONF_INTENT_URL,
     DEFAULTS,
     DOMAIN,
+    LEARNED_FILE,
+    MODELS_DIR,
 )
 from .fast_path import match as fast_match
+from .learned import (
+    REVIEW_SYSTEM,
+    LearnedStore,
+    parse_review,
+    review_request,
+)
 from .llama import LlamaError
 from .commands import (
     COVER_SERVICES,
@@ -48,6 +68,7 @@ from .commands import (
     summarize_states,
     system_prompt,
     tools_schema,
+    validated,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -55,6 +76,10 @@ _LOGGER = logging.getLogger(__name__)
 AGENT_ID = f"{DOMAIN}.intent"
 MAX_HISTORY = 1
 MAX_REMEMBERED = 64
+MAX_CLOUD_CALLS = 3
+# Below this probability of the weakest token the local model is considered unsure.
+DOUBT_PROB = 0.7
+REVIEW_CHECK = timedelta(hours=6)
 
 
 @dataclass
@@ -63,8 +88,25 @@ class IntentSettings:
 
     url: str
     model: str
-    timeout: int
+    timeout: float
     fast: bool = True
+    cloud_url: str = ""
+    cloud_model: str = ""
+    cloud_key: str = ""
+
+    @property
+    def cloud_ready(self) -> bool:
+        """The cloud is used only when it is fully configured and reached over HTTPS."""
+        return bool(self.cloud_url.startswith("https://") and self.cloud_model and self.cloud_key)
+
+
+def _min_probability(choice: dict[str, Any]) -> float | None:
+    """Probability of the least certain generated token, or None if the server sent no logprobs."""
+    content = (choice.get("logprobs") or {}).get("content") if isinstance(choice.get("logprobs"), dict) else None
+    if not isinstance(content, list):
+        return None
+    values = [t["logprob"] for t in content if isinstance(t, dict) and isinstance(t.get("logprob"), (int, float))]
+    return math.exp(min(values)) if values else None
 
 
 class LocalLlamaError(Exception):
@@ -80,23 +122,40 @@ class LocalLlamaClient:
         self._settings = settings
 
     async def async_chat(
-        self, url: str, system: str, user: str, tools: list[dict[str, Any]]
+        self,
+        url: str,
+        system: str,
+        user: str,
+        tools: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        send_tools: bool = False,
+        max_tokens: int = 160,
+        logprobs: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "model": self._settings.model,
+            "model": model or self._settings.model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
             "temperature": 0,
-            "max_tokens": 160,
+            "max_tokens": max_tokens,
             # Схемы инструментов НЕ отправляем: FunctionGemma разворачивает их в 2000 токенов,
             # модель обучена на компактном текстовом описании из system-промпта.
             "stream": False,
         }
+        if send_tools:
+            payload["tools"] = tools
+        if logprobs:
+            payload["logprobs"] = True
         try:
-            async with asyncio.timeout(self._settings.timeout):
-                response = await self._session.post(f"{url}/v1/chat/completions", json=payload)
+            async with asyncio.timeout(timeout or self._settings.timeout):
+                response = await self._session.post(
+                    f"{url}/v1/chat/completions", json=payload, headers=headers
+                )
                 body = await response.json(content_type=None)
         except (TimeoutError, aiohttp.ClientError) as err:
             raise LocalLlamaError(f"model did not answer: {err}") from err
@@ -105,7 +164,11 @@ class LocalLlamaClient:
         choices = body.get("choices") if isinstance(body, dict) else None
         if not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
             raise LocalLlamaError(f"unexpected answer: {str(body)[:200]}")
-        return choices[0]["message"]
+        message = choices[0]["message"]
+        confidence = _min_probability(choices[0])
+        if confidence is not None:
+            message = {**message, "_min_prob": confidence}
+        return message
 
 
 class LocalVoiceIntentAgent(conversation.ConversationEntity):
@@ -123,8 +186,10 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         settings: IntentSettings,
         entities_provider: Callable[[], list[Entity]] | None = None,
         llama: Any = None,
+        store: LearnedStore | None = None,
     ) -> None:
         self.hass = hass
+        self._store = store if store is not None else LearnedStore(None)
         self._entry = entry
         self._settings = settings
         self._entities_provider = entities_provider
@@ -142,6 +207,8 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         """Register as the Assist agent."""
         await super().async_added_to_hass()
         conversation.async_set_agent(self.hass, self._entry, self)
+        await self._store.async_load(self.hass)
+        self.async_on_remove(async_track_time_interval(self.hass, self._review_tick, REVIEW_CHECK))
 
     async def async_will_remove_from_hass(self) -> None:
         for cancel in list(self._pending):
@@ -164,33 +231,148 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
                 response=intent_response, conversation_id=user_input.conversation_id
             )
 
+        # Ступень 1b: готовые сценарии, выученные из прошлых удачных срабатываний.
+        learned = self._store.lookup(user_input.text, entities)
+        if learned:
+            _LOGGER.debug("learned scenario: %s", user_input.text)
+            speech = await self._async_execute(user_input.conversation_id, learned, entities)
+            return self._result(user_input, speech)
+
+        started = asyncio.get_running_loop().time()
+
+        def remaining() -> float:
+            return TOTAL_BUDGET - (asyncio.get_running_loop().time() - started)
+
         system = system_prompt(entities)
         tools = openai_tools(tools_schema(entities))
+
+        # Ступень 2: локальная модель. Исполняем только то, что прошло строгую проверку.
+        actions: list[Action] = []
+        source = "local"
         try:
             url = str(self._settings.url)
+            if self._llama is not None and not self._llama.alive:
+                self._llama.ensure_soon()  # never make the phrase wait for a model restart
+                raise LocalLlamaError("model server is restarting")
             if self._llama is not None:
-                url = await self._llama.ensure()
-            message = await self._client.async_chat(url, system, user_input.text, tools)
-        except (LocalLlamaError, LlamaError) as err:
-            _LOGGER.warning("%s", err)
-            intent_response = intent_helper.IntentResponse(language=user_input.language)
-            intent_response.async_set_speech("Модель недоступна.")
-            return conversation.ConversationResult(
-                response=intent_response,
-                conversation_id=user_input.conversation_id,
-                continue_conversation=False,
+                url = self._llama.url
+            message = await self._client.async_chat(
+                url,
+                system,
+                user_input.text,
+                tools,
+                logprobs=self._settings.cloud_ready,
+                timeout=min(self._settings.timeout, LOCAL_MAX_TIMEOUT, remaining()),
             )
+            actions = validated(self._actions_from_message(message), entities)
+            confidence = message.get("_min_prob")
+            if actions and self._settings.cloud_ready and confidence is not None and confidence < DOUBT_PROB:
+                _LOGGER.info("local model is unsure (%.2f), asking the cloud", confidence)
+                actions = []
+        except (LocalLlamaError, LlamaError) as err:
+            _LOGGER.warning("local model: %s", err)
 
+        # Ступень 3: облако — только если быстрый разбор и локальная модель не справились.
+        if not actions and self._settings.cloud_ready and remaining() >= MIN_CLOUD_TIME:
+            actions = await self._ask_cloud(system, user_input.text, tools, entities, remaining())
+            source = "cloud"
+
+        if not actions:
+            return self._result(user_input, "Не смог выполнить команду.")
+        speech, ok = await self._execute_checked(user_input.conversation_id, actions, entities)
+        if ok and self._store.record(user_input.text, actions, source):
+            _LOGGER.info("new learned scenario: %s", user_input.text)
+        self._save_in_background()
+        return self._result(user_input, speech)
+
+    def _save_in_background(self) -> None:
+        """Writing the cache must not delay the spoken answer."""
+        if self._store.persistent:
+            self.hass.async_create_task(self._store.async_save(self.hass))
+
+    def _result(self, user_input: Any, speech: str) -> conversation.ConversationResult:
+        intent_response = intent_helper.IntentResponse(language=user_input.language)
+        intent_response.async_set_speech(speech)
+        return conversation.ConversationResult(response=intent_response, conversation_id=user_input.conversation_id)
+
+    def _actions_from_message(self, message: dict[str, Any]) -> list[Action]:
         raw_calls = message.get("tool_calls") or []
         actions = [self._action_from_tool_call(call) for call in raw_calls]
         actions = [action for action in actions if action is not None]
         if not actions:
             actions = parse_calls(str(message.get("content") or ""))
+        return actions
 
-        speech = await self._async_execute(user_input.conversation_id, actions, entities)
-        intent_response = intent_helper.IntentResponse(language=user_input.language)
-        intent_response.async_set_speech(speech)
-        return conversation.ConversationResult(response=intent_response, conversation_id=user_input.conversation_id)
+    async def _review_tick(self, _now: Any) -> None:
+        """Every few hours: if a week has passed, let the cloud verify the learned cache."""
+        if not self._settings.cloud_ready or not self._store.review_due():
+            return
+        try:
+            await self.async_review()
+        except Exception:  # noqa: BLE001 — a failed review must never break the agent
+            _LOGGER.exception("weekly review failed")
+
+    async def async_review(self) -> tuple[int, int, int]:
+        """Clean duplicates, then have the cloud verify entries. Returns (removed, kept, dropped).
+
+        The cloud can only confirm or delete an entry, never rewrite one.
+        """
+        entities = self._entities()
+        removed = self._store.clean(entities)
+        batch = self._store.review_batch()
+        kept = dropped = 0
+        if batch:
+            message = await self._client.async_chat(
+                self._settings.cloud_url.rstrip("/"),
+                REVIEW_SYSTEM + " Устройства: " + system_prompt(entities),
+                review_request(batch),
+                [],
+                model=self._settings.cloud_model,
+                headers={"Authorization": f"Bearer {self._settings.cloud_key}"},
+                timeout=REVIEW_TIMEOUT,
+                max_tokens=1200,
+            )
+            verdicts = parse_review(str(message.get("content") or ""), batch)
+            kept, dropped = self._store.apply_review(verdicts)
+            if not verdicts:
+                _LOGGER.warning("cloud review answer was not understood, will retry")
+                await self._store.async_save(self.hass)
+                return removed, 0, 0
+        if not self._store.review_batch(1):  # nothing left to verify this week
+            self._store.finish_review()
+        await self._store.async_save(self.hass)
+        _LOGGER.info("learned cache review: removed %d, confirmed %d, dropped %d", removed, kept, dropped)
+        return removed, kept, dropped
+
+    async def _ask_cloud(
+        self, system: str, text: str, tools: list[dict[str, Any]], entities: list[Entity], budget: float
+    ) -> list[Action]:
+        """One conservative cloud attempt; any doubt means no action."""
+        settings = self._settings
+        system = (
+            system
+            + " Если команда неясна, небезопасна или такого устройства нет — не вызывай функции."
+        )
+        _LOGGER.info("asking the cloud model (quick parser and local model did not understand)")
+        try:
+            message = await self._client.async_chat(
+                settings.cloud_url.rstrip("/"),
+                system,
+                text,
+                tools,
+                model=settings.cloud_model,
+                headers={"Authorization": f"Bearer {settings.cloud_key}"},
+                timeout=min(CLOUD_TIMEOUT, budget),
+                send_tools=True,
+            )
+        except LocalLlamaError as err:
+            _LOGGER.warning("cloud model: %s", err)
+            return []
+        actions = self._actions_from_message(message)
+        if len(actions) > MAX_CLOUD_CALLS:
+            _LOGGER.warning("cloud model returned %d calls, ignoring", len(actions))
+            return []
+        return validated(actions, entities)
 
     @callback
     def _action_from_tool_call(self, call: Any) -> Action | None:
@@ -237,16 +419,26 @@ class LocalVoiceIntentAgent(conversation.ConversationEntity):
         self, conversation_id: str, actions: list[Action], entities: list[Entity]
     ) -> str:
         """Run the parsed calls and describe the outcome."""
+        return (await self._execute_checked(conversation_id, actions, entities))[0]
+
+    async def _execute_checked(
+        self, conversation_id: str, actions: list[Action], entities: list[Entity]
+    ) -> tuple[str, bool]:
+        """Like _async_execute, plus whether every call really ran (only those are learned)."""
         if not actions:
-            return "Не понял команду."
+            return "Не понял команду.", False
         spoken: list[str] = []
+        ok = True
         for action in actions:
             try:
-                spoken.append(await self._async_run(conversation_id, action, entities))
+                part = await self._async_run(conversation_id, action, entities)
             except (ValueError, KeyError, TypeError, AttributeError, HomeAssistantError) as err:
                 _LOGGER.debug("bad call %s: %s", action, err)
-                spoken.append("Не понял команду.")
-        return " ".join(part for part in spoken if part)
+                part = "Не понял команду."
+            if part.startswith("Не "):
+                ok = False
+            spoken.append(part)
+        return " ".join(part for part in spoken if part), ok
 
     async def _async_run(self, conversation_id: str, action: Action, entities: list[Entity]) -> str:
         handlers = {
@@ -463,8 +655,16 @@ async def async_setup_entry(
             LocalVoiceIntentAgent(
                 hass,
                 entry,
-                IntentSettings(url=url, model=str(settings[CONF_INTENT_MODEL]), timeout=int(settings[CONF_INTENT_TIMEOUT])),
+                IntentSettings(
+                    url=url,
+                    model=str(settings[CONF_INTENT_MODEL]),
+                    timeout=float(settings[CONF_INTENT_TIMEOUT]),
+                    cloud_url=str(settings[CONF_CLOUD_URL]) if settings.get(CONF_CLOUD_ENABLED) else "",
+                    cloud_model=str(settings[CONF_CLOUD_MODEL]),
+                    cloud_key=str(settings[CONF_CLOUD_API_KEY]),
+                ),
                 llama=llama,
+                store=LearnedStore(Path(hass.config.path(MODELS_DIR)) / LEARNED_FILE),
             )
         ]
     )

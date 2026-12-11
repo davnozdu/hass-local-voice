@@ -18,6 +18,8 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     SelectSelectorMode,
     TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 
 from .const import (
@@ -27,6 +29,10 @@ from .const import (
     ASR_MODE_FAST,
     CONF_ASR_LANGUAGE,
     CONF_ASR_MODE,
+    CONF_CLOUD_API_KEY,
+    CONF_CLOUD_ENABLED,
+    CONF_CLOUD_MODEL,
+    CONF_CLOUD_URL,
     CONF_SPEED,
     CONF_INTENT_EMBEDDED,
     CONF_INTENT_ENABLED,
@@ -77,7 +83,13 @@ def settings_schema(current: dict[str, Any]) -> vol.Schema:
             vol.Required(CONF_INTENT_URL, default=values[CONF_INTENT_URL]): TextSelector(),
             vol.Required(CONF_INTENT_MODEL, default=values[CONF_INTENT_MODEL]): TextSelector(),
             vol.Required(CONF_INTENT_TIMEOUT, default=values[CONF_INTENT_TIMEOUT]): NumberSelector(
-                NumberSelectorConfig(min=1, max=60, step=1, mode=NumberSelectorMode.BOX)
+                NumberSelectorConfig(min=0.5, max=3, step=0.5, mode=NumberSelectorMode.BOX)
+            ),
+            vol.Required(CONF_CLOUD_ENABLED, default=values[CONF_CLOUD_ENABLED]): BooleanSelector(),
+            vol.Required(CONF_CLOUD_URL, default=values[CONF_CLOUD_URL]): TextSelector(),
+            vol.Required(CONF_CLOUD_MODEL, default=values[CONF_CLOUD_MODEL]): TextSelector(),
+            vol.Required(CONF_CLOUD_API_KEY, default=values[CONF_CLOUD_API_KEY]): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD)
             ),
         }
     )
@@ -92,7 +104,11 @@ def clean(user_input: dict[str, Any]) -> dict[str, Any]:
         CONF_INTENT_ENABLED: bool(user_input[CONF_INTENT_ENABLED]),
         CONF_INTENT_EMBEDDED: bool(user_input[CONF_INTENT_EMBEDDED]),
         CONF_INTENT_URL: "embedded" if user_input[CONF_INTENT_EMBEDDED] else user_input[CONF_INTENT_URL],
-        CONF_INTENT_TIMEOUT: int(user_input[CONF_INTENT_TIMEOUT]),
+        CONF_INTENT_TIMEOUT: float(user_input[CONF_INTENT_TIMEOUT]),
+        CONF_CLOUD_ENABLED: bool(user_input[CONF_CLOUD_ENABLED]),
+        CONF_CLOUD_URL: str(user_input[CONF_CLOUD_URL]).strip().rstrip("/"),
+        CONF_CLOUD_MODEL: str(user_input[CONF_CLOUD_MODEL]).strip(),
+        CONF_CLOUD_API_KEY: str(user_input[CONF_CLOUD_API_KEY]).strip(),
     }
 
 

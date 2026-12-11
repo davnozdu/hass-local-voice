@@ -355,3 +355,71 @@ def pick_status_states(states: Sequence[Any], kind: str | None) -> list[Any]:
     if kind in ("on", "off"):
         return [s for s in states if s.state == kind]
     return list(states)
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def is_valid_action(action: Action, entities: Sequence[Entity]) -> bool:
+    """Strict check of a model-proposed call against what really exists in this house.
+
+    Used before running anything the model suggested, and mandatory for the cloud answer:
+    unknown names, unknown devices and out-of-range numbers are rejected, never guessed.
+    """
+    args = action.arguments
+    if not isinstance(args, dict):
+        return False
+    by_id = {item.entity_id: item for item in entities}
+    areas = set(area_names([e for e in entities if e.domain in CONTROLLABLE or e.domain == "sensor"]))
+
+    target = args.get("entity_id")
+    if target is not None and target not in ("all", "last") and target not in by_id:
+        return False
+    if args.get("area") is not None and args["area"] not in areas:
+        return False
+    if args.get("domain") is not None and args["domain"] not in CONTROLLABLE:
+        return False
+    if args.get("delay_min") is not None and not (_number(args["delay_min"]) and 0 < args["delay_min"] <= 24 * 60):
+        return False
+    for key in ("value", "step"):
+        if args.get(key) is not None and not _number(args[key]):
+            return False
+    if action.name == "set_brightness" and args.get("value") is not None and not 0 <= args["value"] <= 100:
+        return False
+    if action.name == "set_device_value" and args.get("value") is not None and not -100 <= args["value"] <= 100:
+        return False
+    for key in ("entity_id", "area", "domain", "service", "color", "action", "script_id", "scene_id"):
+        if args.get(key) is not None and not isinstance(args[key], str):
+            return False
+
+    # Without any target the call would hit "everything": refuse.
+    has_target = target is not None or args.get("area") is not None or args.get("domain") is not None
+
+    if action.name == "set_device_state":
+        service = args.get("service")
+        return has_target and (service in SERVICES or service in COVER_SERVICES)
+    if action.name == "set_brightness":
+        return has_target and (_number(args.get("value")) or _number(args.get("step")))
+    if action.name == "set_light_color":
+        return has_target and (args.get("color") in COLORS or args.get("color") in WHITE)
+    if action.name == "set_device_value":
+        return has_target and (_number(args.get("value")) or _number(args.get("step")))
+    if action.name == "get_device_status":
+        return True
+    if action.name == "media_control":
+        return target in by_id and args.get("action") in MEDIA_SERVICES
+    if action.name == "run_script":
+        item = by_id.get(args.get("script_id"))
+        return item is not None and item.domain == "script"
+    if action.name == "activate_scene":
+        item = by_id.get(args.get("scene_id"))
+        return item is not None and item.domain == "scene"
+    return False
+
+
+def validated(actions: Sequence[Action], entities: Sequence[Entity]) -> list[Action]:
+    """Keep only valid calls; if any call is invalid the whole answer is dropped (conservative)."""
+    if not actions or not all(is_valid_action(action, entities) for action in actions):
+        return []
+    return list(actions)

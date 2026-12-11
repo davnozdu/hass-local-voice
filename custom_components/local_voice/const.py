@@ -15,9 +15,22 @@ CONF_INTENT_URL = "intent_url"
 CONF_INTENT_MODEL = "intent_model"
 CONF_INTENT_TIMEOUT = "intent_timeout"
 CONF_INTENT_EMBEDDED = "intent_embedded"
+CONF_CLOUD_ENABLED = "cloud_enabled"
+CONF_CLOUD_URL = "cloud_url"
+CONF_CLOUD_MODEL = "cloud_model"
+CONF_CLOUD_API_KEY = "cloud_api_key"
+CLOUD_DEFAULT_URL = "https://ollama.com"
+# Latency budget of one spoken command: the quick parser and the learned cache answer
+# instantly; the models share TOTAL_BUDGET seconds, after that the answer is "не смог".
+TOTAL_BUDGET = 3.0
+LOCAL_MAX_TIMEOUT = 1.5
+CLOUD_TIMEOUT = 3.0
+MIN_CLOUD_TIME = 0.7  # not worth asking the cloud with less time than this
+REVIEW_TIMEOUT = 60  # the weekly review runs in the background
+LEARNED_FILE = "learned.json"
 INTENT_DEFAULT_URL = "embedded"
 INTENT_MODEL_NAME = "functiongemma-ha-ru"
-INTENT_TIMEOUT = 10
+INTENT_TIMEOUT = 1.5
 
 ASR_MODE_ACCURATE = "accurate"
 ASR_MODE_FAST = "fast"
@@ -47,6 +60,11 @@ DEFAULTS = {
     CONF_INTENT_URL: INTENT_DEFAULT_URL,
     CONF_INTENT_MODEL: INTENT_MODEL_NAME,
     CONF_INTENT_TIMEOUT: INTENT_TIMEOUT,
+    # The cloud is the last resort and stays off until the user turns it on.
+    CONF_CLOUD_ENABLED: False,
+    CONF_CLOUD_URL: CLOUD_DEFAULT_URL,
+    CONF_CLOUD_MODEL: "",
+    CONF_CLOUD_API_KEY: "",
 }
 
 MODELS_DIR = "local_voice"

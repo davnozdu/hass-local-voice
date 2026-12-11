@@ -17,8 +17,9 @@ LOGGER = logging.getLogger(__name__)
 BIN_DIR = Path(__file__).parent / "bin"
 ARCHES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 ASR_START_TIMEOUT = 60
-ASR_TIMEOUT = 120
-TTS_TIMEOUT = 120
+# Hang guards only; real phrases finish in a second or two.
+ASR_TIMEOUT = 20
+TTS_TIMEOUT = 20
 
 
 class EngineError(Exception):

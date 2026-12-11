@@ -72,9 +72,11 @@ async def test_embedded_server_is_asked_for_url():
         ensured = []
 
         class FakeLlama:
-            async def ensure(self):
+            alive = True
+            url = "http://127.0.0.1:4242"
+
+            def ensure_soon(self):
                 ensured.append(True)
-                return "http://127.0.0.1:4242"
 
         agent._llama = FakeLlama()
         with patch.object(
@@ -85,7 +87,7 @@ async def test_embedded_server_is_asked_for_url():
         ) as chat:
             await agent.async_process(SimpleNamespace(text="включи свет на кухне", language="ru",
                                                       conversation_id="c1", context=None))
-        assert ensured and chat.await_args.args[0] == "http://127.0.0.1:4242"
+        assert not ensured and chat.await_args.args[0] == "http://127.0.0.1:4242"
         assert services.calls == [("light", "turn_on", {"entity_id": "light.kitchen"})]
 
 
@@ -357,5 +359,165 @@ async def test_unreachable_model_is_reported():
     from custom_components.local_voice.conversation import LocalLlamaError
 
     speech = await run(agent, "включи свет на кухне", error=LocalLlamaError("down"))
-    assert speech == "Модель недоступна."
+    assert speech == "Не смог выполнить команду."
     assert services.calls == []
+
+
+# --- облако: последняя ступень конвейера -------------------------------------------------
+
+GOOD = {"content": "", "tool_calls": [{"function": {"name": "set_device_state",
+        "arguments": '{"entity_id":"light.kitchen","service":"turn_on"}'}}]}
+
+
+def cloud_agent(ready: bool = True):
+    agent, services = make_agent(ENTITIES)
+    if ready:
+        agent._settings.cloud_url = "https://ollama.com"
+        agent._settings.cloud_model = "m"
+        agent._settings.cloud_key = "k"
+    return agent, services
+
+
+async def run_chain(agent, local, cloud):
+    """local / cloud: dict answer or Exception; returns (speech, chat mock)."""
+    def side(url, *args, **kwargs):
+        value = cloud if kwargs.get("model") else local
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    chat = AsyncMock(side_effect=side)
+    with patch.object(agent._client, "async_chat", chat):
+        result = await agent.async_process(
+            SimpleNamespace(text="сделай уютно", language="ru", conversation_id="c1", context=None)  # type: ignore[arg-type]
+        )
+    return speech_of(result), chat
+
+
+async def test_cloud_not_called_when_local_model_understood():
+    agent, services = cloud_agent()
+    speech, chat = await run_chain(agent, GOOD, GOOD)
+    assert chat.await_count == 1
+    assert services.calls
+
+
+async def test_cloud_called_when_local_gives_nothing():
+    from custom_components.local_voice.conversation import LocalLlamaError
+
+    agent, services = cloud_agent()
+    for local in ({"content": "", "tool_calls": []}, LocalLlamaError("down")):
+        services.calls.clear()
+        speech, chat = await run_chain(agent, local, GOOD)
+        assert chat.await_count == 2
+        assert services.calls
+
+
+async def test_cloud_disabled_by_default():
+    agent, services = cloud_agent(ready=False)
+    speech, chat = await run_chain(agent, {"content": "", "tool_calls": []}, GOOD)
+    assert chat.await_count == 1
+    assert speech == "Не смог выполнить команду."
+    assert services.calls == []
+
+
+async def test_cloud_unknown_device_is_refused():
+    agent, services = cloud_agent()
+    bad = {"content": "", "tool_calls": [{"function": {"name": "set_device_state",
+           "arguments": '{"entity_id":"lock.front_door","service":"turn_off"}'}}]}
+    speech, _ = await run_chain(agent, {"content": "", "tool_calls": []}, bad)
+    assert speech == "Не смог выполнить команду."
+    assert services.calls == []
+
+
+async def test_cloud_error_or_partial_garbage_does_nothing():
+    from custom_components.local_voice.conversation import LocalLlamaError
+
+    agent, services = cloud_agent()
+    speech, _ = await run_chain(agent, {"content": "", "tool_calls": []}, LocalLlamaError("timeout"))
+    assert speech == "Не смог выполнить команду."
+    mixed = {"content": "", "tool_calls": GOOD["tool_calls"] + [{"function": {"name": "set_device_state",
+             "arguments": '{"service":"turn_off"}'}}]}
+    speech, _ = await run_chain(agent, {"content": "", "tool_calls": []}, mixed)
+    assert speech == "Не смог выполнить команду."
+    assert services.calls == []
+
+
+def test_cloud_requires_https_model_and_key():
+    ok = IntentSettings(url="x", model="m", timeout=1, cloud_url="https://h", cloud_model="m", cloud_key="k")
+    assert ok.cloud_ready
+    assert not IntentSettings(url="x", model="m", timeout=1, cloud_url="http://h", cloud_model="m", cloud_key="k").cloud_ready
+    assert not IntentSettings(url="x", model="m", timeout=1, cloud_url="https://h", cloud_model="", cloud_key="k").cloud_ready
+    assert not IntentSettings(url="x", model="m", timeout=1, cloud_url="https://h", cloud_model="m", cloud_key="").cloud_ready
+
+
+# --- время: ассистент не должен ждать дольше бюджета ---------------------------------------
+
+async def test_dead_local_server_is_restarted_in_background_not_awaited():
+    agent, services = cloud_agent()
+    restarts = []
+
+    class DeadLlama:
+        alive = False
+        url = ""
+
+        def ensure_soon(self):
+            restarts.append(True)
+
+    agent._llama = DeadLlama()
+    speech, chat = await run_chain(agent, {"content": "", "tool_calls": []}, GOOD)
+    assert restarts and chat.await_count == 1  # local skipped, straight to the cloud
+    assert services.calls
+
+
+async def test_slow_models_never_exceed_the_budget():
+    import asyncio
+
+    import custom_components.local_voice.conversation as conv
+
+    agent, services = cloud_agent()
+    seen = []
+
+    async def slow(url, system, user, tools, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        await asyncio.sleep(10)
+
+    with patch.object(agent._client, "async_chat", slow), \
+            patch.object(conv, "TOTAL_BUDGET", 0.3), patch.object(conv, "LOCAL_MAX_TIMEOUT", 0.1), \
+            patch.object(conv, "MIN_CLOUD_TIME", 0.05):
+        # The real client enforces `timeout`; emulate it so the test measures our budgets.
+        async def bounded(url, system, user, tools, **kwargs):
+            seen.append(kwargs.get("timeout"))
+            await asyncio.sleep(kwargs["timeout"])
+            raise conv.LocalLlamaError("timeout")
+
+        with patch.object(agent._client, "async_chat", bounded):
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            result = await agent.async_process(
+                SimpleNamespace(text="сделай уютно", language="ru", conversation_id="c1", context=None)  # type: ignore[arg-type]
+            )
+            elapsed = loop.time() - start
+    assert speech_of(result) == "Не смог выполнить команду."
+    assert elapsed < 0.45 and len(seen) == 2 and seen[0] <= 0.1 and seen[1] <= 0.3
+    assert services.calls == []
+
+
+async def test_cloud_skipped_when_local_used_up_the_budget():
+    import asyncio
+
+    import custom_components.local_voice.conversation as conv
+
+    agent, _ = cloud_agent()
+    calls = []
+
+    async def local_slow(url, system, user, tools, **kwargs):
+        calls.append(kwargs.get("model"))
+        await asyncio.sleep(0.12)
+        raise conv.LocalLlamaError("timeout")
+
+    with patch.object(agent._client, "async_chat", local_slow), \
+            patch.object(conv, "TOTAL_BUDGET", 0.15), patch.object(conv, "MIN_CLOUD_TIME", 0.1):
+        speech = speech_of(await agent.async_process(
+            SimpleNamespace(text="сделай уютно", language="ru", conversation_id="c1", context=None)  # type: ignore[arg-type]
+        ))
+    assert speech == "Не смог выполнить команду." and calls == [None]
